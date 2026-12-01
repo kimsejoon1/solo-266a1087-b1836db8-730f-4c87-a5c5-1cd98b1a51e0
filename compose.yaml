@@ -1,0 +1,31 @@
+services:
+  recorder:
+    build: .
+    image: recorder-ring-buffer:latest
+    container_name: recorder-ring-buffer
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8000}:8000"
+    environment:
+      # Number of segment slots (must be >= your largest retained range plus
+      # whatever the ring keeps rotating through).
+      SLOT_COUNT: "${SLOT_COUNT:-12}"
+      # Optional per-upload safety limit in bytes; 0 disables it.
+      MAX_SEGMENT_BYTES: "${MAX_SEGMENT_BYTES:-0}"
+      DATA_DIR: /data
+    volumes:
+      # Named volume keeps footage and active holds across restarts.
+      - recorder-data:/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  recorder-data:
