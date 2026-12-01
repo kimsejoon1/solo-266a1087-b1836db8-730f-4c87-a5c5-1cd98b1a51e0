@@ -10,12 +10,21 @@ services:
       # Number of segment slots (must be >= your largest retained range plus
       # whatever the ring keeps rotating through).
       SLOT_COUNT: "${SLOT_COUNT:-12}"
-      # Optional per-upload safety limit in bytes; 0 disables it.
+      # Optional per-upload safety limit in bytes; 0 disables it.  With
+      # encryption enabled the effective limit is capped at 8 MiB.
       MAX_SEGMENT_BYTES: "${MAX_SEGMENT_BYTES:-0}"
       DATA_DIR: /data
+      # Static encryption: named AES-256 keys are read from the mounted
+      # local file; INITIAL_KEY names the key used until the operator
+      # rotates to another key in the same file via PUT /keys/current.
+      KEY_FILE: /keys/keys.json
+      INITIAL_KEY: "${INITIAL_KEY:-main}"
     volumes:
       # Named volume keeps footage and active holds across restarts.
       - recorder-data:/data
+      # Local key file, mounted read-only.  Create it from keys.example.json
+      # (see README) before `docker compose up`.
+      - "${KEYS_FILE:-./keys.json}:/keys/keys.json:ro"
     healthcheck:
       test:
         - CMD

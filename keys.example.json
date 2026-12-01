@@ -1,0 +1,6 @@
+{
+  "keys": {
+    "main": "REPLACE_WITH_BASE64_OF_32_RANDOM_BYTES",
+    "standby": "REPLACE_WITH_BASE64_OF_32_RANDOM_BYTES"
+  }
+}

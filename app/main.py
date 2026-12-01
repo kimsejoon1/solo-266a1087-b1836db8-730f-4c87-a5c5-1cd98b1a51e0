@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
 from contextlib import asynccontextmanager
 from typing import Optional
 
@@ -13,6 +12,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .config import Settings
+from .crypto import KeyRing
 from .errors import ApiError
 from .store import Store
 
@@ -26,12 +26,23 @@ class HoldRequest(BaseModel):
     )
 
 
+class KeySwitchRequest(BaseModel):
+    key: str = Field(
+        ...,
+        min_length=1,
+        description="Name of a key present in the mounted key file",
+    )
+
+
 def create_app(settings: Optional[Settings] = None) -> FastAPI:
     settings = settings or Settings.from_env()
+    key_ring = KeyRing(settings.key_file) if settings.key_file is not None else None
     store = Store(
         settings.data_dir,
         slot_count=settings.slot_count,
         max_segment_bytes=settings.max_segment_bytes,
+        key_ring=key_ring,
+        initial_key=settings.initial_key,
     )
 
     @asynccontextmanager
@@ -97,11 +108,10 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     oldest_retained=oldest,
                 )
 
-        tmp_path = store.new_spool_path(number)
+        tmp_spool = store.new_spool(number)
         digest = hashlib.sha256()
         size = 0
         try:
-            handle = await anyio.to_thread.run_sync(open, tmp_path, "wb")
             try:
                 async for chunk in request.stream():
                     if not chunk:
@@ -118,11 +128,10 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                             max_segment_bytes=store.max_segment_bytes,
                         )
                     digest.update(chunk)
-                    await anyio.to_thread.run_sync(handle.write, chunk)
-                await anyio.to_thread.run_sync(handle.flush)
-                await anyio.to_thread.run_sync(os.fsync, handle.fileno())
+                    await anyio.to_thread.run_sync(tmp_spool.write, chunk)
+                await anyio.to_thread.run_sync(tmp_spool.close)
             finally:
-                await anyio.to_thread.run_sync(handle.close)
+                await anyio.to_thread.run_sync(tmp_spool.close)
             if size == 0:
                 raise ApiError(422, "empty_segment", "segment body is empty")
             actual = digest.hexdigest()
@@ -135,12 +144,12 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     actual=actual,
                 )
             outcome = await anyio.to_thread.run_sync(
-                store.commit_upload, number, tmp_path, size, actual
+                store.commit_upload, number, tmp_spool, size, actual
             )
         finally:
             try:
-                if tmp_path.exists():
-                    tmp_path.unlink()
+                if tmp_spool.path.exists():
+                    tmp_spool.path.unlink()
             except OSError:
                 pass
 
@@ -174,6 +183,22 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "slot_count": store.slot_count,
             "slot_exhausted": len(numbers) >= store.slot_count,
         }
+
+    # ------------------------------------------------------------------ keys
+
+    @app.get("/keys")
+    def list_keys() -> dict:
+        """Current key name and how many stored segments each key protects."""
+        return store.key_status()
+
+    @app.put("/keys/current")
+    def switch_current_key(payload: KeySwitchRequest) -> dict:
+        """Rotate the active key to another key from the mounted file.
+
+        Uploads already being received are not waited for; every segment is
+        sealed with whichever key is active when its commit runs.
+        """
+        return store.rotate_key(payload.key)
 
     # ------------------------------------------------------------------ holds
 

@@ -20,3 +20,11 @@ class ApiError(Exception):
         self.code = code
         self.message = message
         self.extra = extra
+
+
+class StartupError(Exception):
+    """Fatal problem found while opening the store (e.g. a missing key).
+
+    Raised before any data mutation, so stored segments and hold records are
+    left exactly as they were; the process is expected to fail startup.
+    """

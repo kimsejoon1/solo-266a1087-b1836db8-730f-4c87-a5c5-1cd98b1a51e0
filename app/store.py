@@ -17,11 +17,20 @@ A hold protects the closed number range ``[start, end]``.  Numbers in that
 range that have not been recorded yet are reserved: the distinct segment
 numbers required by all active holds (recorded or not) may never exceed the
 configured slot count.
+
+Encryption at rest is optional and driven by a key file (see
+``app.crypto``).  When enabled, new segments are sealed with AES-GCM under
+the *currently active* key at commit time, spool files are sealed with an
+ephemeral in-memory key, and each catalogue row records which key protects
+it (``enc_key``, NULL for legacy plaintext).  The active key name is
+persisted in the ``meta`` table so a restart keeps using it; checksums and
+duplicate detection always run over the original plaintext bytes.
 """
 
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import secrets
 import sqlite3
@@ -32,14 +41,30 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Iterator, Optional, Sequence
 
-from .errors import ApiError
+from .crypto import (
+    SEGMENT_MAGIC,
+    KeyFileError,
+    KeyRing,
+    SegmentDecryptError,
+    SpoolWriter,
+    decrypt_segment_file,
+    encrypt_segment_file,
+    segment_file_size,
+)
+from .errors import ApiError, StartupError
+
+#: Hard upload limit while encryption is enabled (a lower configured limit
+#: still wins).  Encrypted segments are sealed as a single AES-GCM message,
+#: so the cap also bounds the memory one commit may hold.
+ENCRYPTION_SEGMENT_LIMIT = 8 * 1024 * 1024
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS segments (
     number       INTEGER PRIMARY KEY,
     size         INTEGER NOT NULL,
     sha256       TEXT NOT NULL,
-    received_at  REAL NOT NULL
+    received_at  REAL NOT NULL,
+    enc_key      TEXT
 );
 CREATE TABLE IF NOT EXISTS holds (
     id           TEXT PRIMARY KEY,
@@ -48,6 +73,10 @@ CREATE TABLE IF NOT EXISTS holds (
     created_at   REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS holds_by_range ON holds(start_number, end_number);
+CREATE TABLE IF NOT EXISTS meta (
+    key          TEXT PRIMARY KEY,
+    value        TEXT NOT NULL
+);
 """
 
 
@@ -57,6 +86,9 @@ class Segment:
     size: int
     sha256: str
     received_at: float
+    # Name of the key protecting this segment; None means plaintext at rest.
+    # ``size`` and ``sha256`` always describe the original plaintext bytes.
+    enc_key: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -79,7 +111,13 @@ class IngestOutcome:
 
 
 def _segment(row: Sequence) -> Segment:
-    return Segment(number=row[0], size=row[1], sha256=row[2], received_at=row[3])
+    return Segment(
+        number=row[0],
+        size=row[1],
+        sha256=row[2],
+        received_at=row[3],
+        enc_key=row[4],
+    )
 
 
 def _hold(row: Sequence) -> Hold:
@@ -140,18 +178,31 @@ class Store:
         data_dir: Path,
         slot_count: int,
         max_segment_bytes: int = 0,
+        key_ring: Optional[KeyRing] = None,
+        initial_key: Optional[str] = None,
     ) -> None:
         if slot_count < 1:
             raise ValueError("slot_count must be >= 1")
         if max_segment_bytes < 0:
             raise ValueError("max_segment_bytes must be >= 0")
+        if (key_ring is None) != (initial_key is None):
+            raise ValueError("key_ring and initial_key must be provided together")
         self.data_dir = Path(data_dir)
         self.slot_count = slot_count
+        if key_ring is not None and (
+            max_segment_bytes == 0 or max_segment_bytes > ENCRYPTION_SEGMENT_LIMIT
+        ):
+            # Encrypted segments are sealed as one AES-GCM message; cap the
+            # upload size so a commit never has to buffer unbounded plaintext.
+            max_segment_bytes = ENCRYPTION_SEGMENT_LIMIT
         self.max_segment_bytes = max_segment_bytes
         self.segments_dir = self.data_dir / "segments"
         self.tmp_dir = self.data_dir / "tmp"
         self.recovery_dir = self.data_dir / "recovery"
         self.db_path = self.data_dir / "ringbuf.sqlite3"
+        self._key_ring = key_ring
+        self._initial_key = initial_key
+        self._current_key: Optional[str] = None
         self._lock = threading.Lock()
         self._number_locks = _NumberLocks()
         self._conn: Optional[sqlite3.Connection] = None
@@ -176,7 +227,7 @@ class Store:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=FULL")
             conn.execute("PRAGMA quick_check").fetchone()
-            conn.executescript(_SCHEMA)
+            self._ensure_schema(conn)
         except sqlite3.DatabaseError:
             if conn is not None:
                 conn.close()
@@ -189,9 +240,73 @@ class Store:
             )
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=FULL")
-            conn.executescript(_SCHEMA)
+            self._ensure_schema(conn)
         self._conn = conn
+        # Key validation happens before reconciliation so a missing key fails
+        # startup with every segment file and hold record still in place.
+        self._init_encryption()
         self._reconcile()
+
+    @staticmethod
+    def _ensure_schema(conn: sqlite3.Connection) -> None:
+        conn.executescript(_SCHEMA)
+        # Databases written before encryption existed lack the column.
+        columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(segments)")
+        }
+        if "enc_key" not in columns:
+            conn.execute("ALTER TABLE segments ADD COLUMN enc_key TEXT")
+
+    def _init_encryption(self) -> None:
+        """Resolve the active key and verify every needed key is present.
+
+        Raises :class:`StartupError` — before any data is touched — when the
+        current key or a key that stored segments still depend on is missing
+        from the key file.
+        """
+        assert self._conn is not None, "Store.open() not called"
+        conn = self._conn
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key = 'current_key'"
+        ).fetchone()
+        stored_current = row[0] if row else None
+        needed = {
+            r[0]
+            for r in conn.execute(
+                "SELECT DISTINCT enc_key FROM segments WHERE enc_key IS NOT NULL"
+            )
+        }
+        if self._key_ring is None:
+            if stored_current is not None or needed:
+                raise StartupError(
+                    "stored data is protected with encryption keys (current"
+                    f" key {stored_current!r}, segment keys {sorted(needed)})"
+                    " but KEY_FILE is not configured; refusing to start,"
+                    " segments and holds left untouched"
+                )
+            self._current_key = None
+            return
+        current = stored_current if stored_current is not None else self._initial_key
+        missing: list[str] = []
+        if current is None or self._key_ring.get(current) is None:
+            missing.append(f"current key {current!r}")
+        for name in sorted(needed):
+            if self._key_ring.get(name) is None:
+                missing.append(f"key {name!r} (still protects stored segments)")
+        if missing:
+            raise StartupError(
+                f"key file {self._key_ring.path} does not provide "
+                + ", ".join(missing)
+                + "; refusing to start, segments and holds left untouched"
+            )
+        if stored_current is None:
+            # First boot with encryption: the configured initial key becomes
+            # the active one and is persisted so restarts keep using it.
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES ('current_key', ?)",
+                (current,),
+            )
+        self._current_key = current
 
     def close(self) -> None:
         with self._lock:
@@ -224,14 +339,11 @@ class Store:
         served and is dropped.
         """
         with self._transaction() as conn:
-            rows = conn.execute("SELECT number, size FROM segments").fetchall()
-            for number, size in rows:
-                path = self.segment_path(number)
-                try:
-                    good = path.is_file() and path.stat().st_size == size
-                except OSError:
-                    good = False
-                if not good:
+            rows = conn.execute(
+                "SELECT number, size, enc_key FROM segments"
+            ).fetchall()
+            for number, size, enc_key in rows:
+                if not self._file_matches(number, size, enc_key):
                     conn.execute("DELETE FROM segments WHERE number = ?", (number,))
 
             known = {
@@ -244,6 +356,24 @@ class Store:
                     entry.unlink()
                 except OSError:
                     pass
+
+    def _file_matches(self, number: int, size: int, enc_key: Optional[str]) -> bool:
+        """Whether the on-disk file plausibly holds the catalogued segment.
+
+        ``size`` is the plaintext length; an encrypted file additionally
+        carries the magic header, nonce and GCM tag.  The full GCM tag is
+        verified lazily at read time, not on every startup.
+        """
+        path = self.segment_path(number)
+        try:
+            if enc_key is None:
+                return path.is_file() and path.stat().st_size == size
+            if not path.is_file() or path.stat().st_size != segment_file_size(size):
+                return False
+            with open(path, "rb") as handle:
+                return handle.read(len(SEGMENT_MAGIC)) == SEGMENT_MAGIC
+        except OSError:
+            return False
 
     # ------------------------------------------------------------ transactions
 
@@ -283,7 +413,8 @@ class Store:
 
     def segment(self, number: int) -> Optional[Segment]:
         rows = self._read(
-            "SELECT number, size, sha256, received_at FROM segments WHERE number = ?",
+            "SELECT number, size, sha256, received_at, enc_key FROM segments"
+            " WHERE number = ?",
             (number,),
         )
         return _segment(rows[0]) if rows else None
@@ -387,6 +518,76 @@ class Store:
             "retained_segments": union_size(ranges),
             "slot_count": self.slot_count,
         }
+
+    # -------------------------------------------------------- key management
+
+    @property
+    def encryption_enabled(self) -> bool:
+        return self._key_ring is not None
+
+    @property
+    def current_key(self) -> Optional[str]:
+        return self._current_key
+
+    def key_status(self) -> dict:
+        """Current key plus how many stored segments each key still protects.
+
+        This is what an operator checks before retiring an old key from the
+        key file: only keys with a zero count (and that are not current) are
+        safe to remove.
+        """
+        rows = self._read(
+            "SELECT enc_key, COUNT(*) FROM segments GROUP BY enc_key"
+        )
+        by_key: dict[str, int] = {}
+        plaintext = 0
+        for enc_key, count in rows:
+            if enc_key is None:
+                plaintext = count
+            else:
+                by_key[enc_key] = count
+        return {
+            "encryption_enabled": self.encryption_enabled,
+            "current_key": self._current_key,
+            "available_keys": self._key_ring.names() if self._key_ring else [],
+            "segments_by_key": by_key,
+            "plaintext_segments": plaintext,
+            "max_segment_bytes": self.max_segment_bytes,
+        }
+
+    def rotate_key(self, name: str) -> dict:
+        """Make ``name`` the active key for segments committed from now on.
+
+        The key file is re-read first so keys published since startup become
+        selectable.  In-flight uploads are not waited for: each segment is
+        sealed with whichever key is active when its commit runs.
+        """
+        if self._key_ring is None:
+            raise ApiError(
+                409,
+                "encryption_not_configured",
+                "this service runs without a key file; key rotation is"
+                " unavailable",
+            )
+        try:
+            self._key_ring.reload()
+        except KeyFileError as exc:
+            raise ApiError(422, "key_file_invalid", str(exc)) from exc
+        if self._key_ring.get(name) is None:
+            raise ApiError(
+                404,
+                "key_not_found",
+                f"no key named {name!r} in {self._key_ring.path}",
+                available_keys=self._key_ring.names(),
+            )
+        with self._transaction() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value)"
+                " VALUES ('current_key', ?)",
+                (name,),
+            )
+            self._current_key = name
+        return self.key_status()
 
     # ------------------------------------------------------------- hold rules
 
@@ -501,35 +702,16 @@ class Store:
 
     # ---------------------------------------------------------------- uploads
 
-    def store_spool(self, number: int, chunks: Iterable[bytes]) -> tuple[Path, int, str]:
-        """Write an upload body to a temporary file and hash it."""
+    def new_spool(self, number: int) -> SpoolWriter:
+        """Open a spool file for one in-flight upload.
+
+        With encryption enabled the spool is sealed record-by-record under
+        an ephemeral key that exists only in memory, so staging never writes
+        plaintext to disk.
+        """
         if number < 0:
             raise ApiError(422, "invalid_number", "segment number must be >= 0")
-        tmp_path = self.new_spool_path(number)
-        digest = hashlib.sha256()
-        size = 0
-        try:
-            with open(tmp_path, "wb") as handle:
-                for chunk in chunks:
-                    if not chunk:
-                        continue
-                    size += len(chunk)
-                    if self.max_segment_bytes and size > self.max_segment_bytes:
-                        raise ApiError(
-                            413,
-                            "segment_too_large",
-                            f"segment exceeds the {self.max_segment_bytes}-byte limit",
-                        )
-                    digest.update(chunk)
-                    handle.write(chunk)
-                handle.flush()
-                os.fsync(handle.fileno())
-            if size == 0:
-                raise ApiError(422, "empty_segment", "segment body is empty")
-            return tmp_path, size, digest.hexdigest()
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
+        return SpoolWriter(self.new_spool_path(number), self.encryption_enabled)
 
     def ingest(
         self,
@@ -537,8 +719,26 @@ class Store:
         chunks: Iterable[bytes],
         expected_sha256: Optional[str] = None,
     ) -> IngestOutcome:
-        tmp_path, size, sha256 = self.store_spool(number, chunks)
+        spool = self.new_spool(number)
+        digest = hashlib.sha256()
+        size = 0
         try:
+            for chunk in chunks:
+                if not chunk:
+                    continue
+                size += len(chunk)
+                if self.max_segment_bytes and size > self.max_segment_bytes:
+                    raise ApiError(
+                        413,
+                        "segment_too_large",
+                        f"segment exceeds the {self.max_segment_bytes}-byte limit",
+                    )
+                digest.update(chunk)
+                spool.write(chunk)
+            spool.close()
+            if size == 0:
+                raise ApiError(422, "empty_segment", "segment body is empty")
+            sha256 = digest.hexdigest()
             if expected_sha256 and sha256 != expected_sha256.strip().lower():
                 raise ApiError(
                     422,
@@ -547,19 +747,19 @@ class Store:
                     expected=expected_sha256,
                     actual=sha256,
                 )
-            return self.commit_upload(number, tmp_path, size, sha256)
+            return self.commit_upload(number, spool, size, sha256)
         finally:
-            tmp_path.unlink(missing_ok=True)
+            spool.close()
+            spool.path.unlink(missing_ok=True)
 
     def commit_upload(
-        self, number: int, tmp_path: Path, size: int, sha256: str
+        self, number: int, spool: SpoolWriter, size: int, sha256: str
     ) -> IngestOutcome:
-        """Commit a fully spooled segment file.  Takes ownership of ``tmp_path``."""
-        tmp_path = Path(tmp_path)
+        """Commit a fully spooled segment.  Takes ownership of ``spool``."""
         try:
-            result = self._commit_segment(number, tmp_path, size, sha256)
+            result = self._commit_segment(number, spool, size, sha256)
         finally:
-            tmp_path.unlink(missing_ok=True)
+            spool.path.unlink(missing_ok=True)
         return result
 
     def _sync_dir(self) -> None:
@@ -575,73 +775,100 @@ class Store:
             os.close(fd)
 
     def _commit_segment(
-        self, number: int, tmp_path: Path, size: int, sha256: str
+        self, number: int, spool: SpoolWriter, size: int, sha256: str
     ) -> IngestOutcome:
         # Serialise the per-segment-number check with the hashing of a
         # concurrent duplicate upload, otherwise two writers could both pass it
         # and then contend for the node's single content file.
         with self._number_locks.acquire(number):
-            return self._commit_segment_locked(number, tmp_path, size, sha256)
+            return self._commit_segment_locked(number, spool, size, sha256)
 
     def _commit_segment_locked(
-        self, number: int, tmp_path: Path, size: int, sha256: str
+        self, number: int, spool: SpoolWriter, size: int, sha256: str
     ) -> IngestOutcome:
         victim: Optional[Segment] = None
         created: Optional[Segment] = None
-        with self._transaction() as conn:
-            existing = conn.execute(
-                "SELECT number, size, sha256, received_at FROM segments WHERE number = ?",
-                (number,),
-            ).fetchone()
-            if existing is not None:
-                current = _segment(existing)
-                if current.size == size and current.sha256 == sha256:
-                    # Idempotent retry: these exact bytes are already retained.
-                    return IngestOutcome(current, (), duplicate=True)
-                raise ApiError(
-                    409,
-                    "segment_conflict",
-                    f"segment {number} is already retained with different content",
-                    stored_size=current.size,
-                    stored_sha256=current.sha256,
-                )
-
-            oldest = conn.execute("SELECT MIN(number) FROM segments").fetchone()[0]
-            if oldest is not None and number < oldest:
-                raise ApiError(
-                    409,
-                    "segment_already_overwritten",
-                    f"segment {number} predates the buffer window and was"
-                    " overwritten; the recorder must not go backwards",
-                    number=number,
-                    oldest_retained=oldest,
-                )
-
-            count = int(conn.execute("SELECT COUNT(*) FROM segments").fetchone()[0])
-            if count >= self.slot_count:
-                victim = self._oldest_unprotected(conn)
-                if victim is None:
+        staging: Optional[Path] = None
+        try:
+            with self._transaction() as conn:
+                existing = conn.execute(
+                    "SELECT number, size, sha256, received_at, enc_key"
+                    " FROM segments WHERE number = ?",
+                    (number,),
+                ).fetchone()
+                if existing is not None:
+                    current = _segment(existing)
+                    if current.size == size and current.sha256 == sha256:
+                        # Idempotent retry: these exact bytes are already
+                        # retained.  Comparison runs over plaintext size and
+                        # hash, so it holds across key rotations too.
+                        return IngestOutcome(current, (), duplicate=True)
                     raise ApiError(
-                        507,
-                        "buffer_full",
-                        "every slot holds a retained segment; release a hold"
-                        " before more segments can be accepted",
-                        slot_count=self.slot_count,
+                        409,
+                        "segment_conflict",
+                        f"segment {number} is already retained with different"
+                        " content",
+                        stored_size=current.size,
+                        stored_sha256=current.sha256,
                     )
-                conn.execute("DELETE FROM segments WHERE number = ?", (victim.number,))
 
-            # Rename the complete upload into place before committing the row.
-            # A crash between rename and COMMIT leaves an orphan that startup
-            # reconciliation removes; a failed INSERT rolls back and the old
-            # victim row/file (unlinked only after commit) remain intact.
-            os.replace(tmp_path, self.segment_path(number))
-            received_at = time.time()
-            conn.execute(
-                "INSERT INTO segments(number, size, sha256, received_at)"
-                " VALUES (?,?,?,?)",
-                (number, size, sha256, received_at),
-            )
-            created = Segment(number, size, sha256, received_at)
+                oldest = conn.execute("SELECT MIN(number) FROM segments").fetchone()[0]
+                if oldest is not None and number < oldest:
+                    raise ApiError(
+                        409,
+                        "segment_already_overwritten",
+                        f"segment {number} predates the buffer window and was"
+                        " overwritten; the recorder must not go backwards",
+                        number=number,
+                        oldest_retained=oldest,
+                    )
+
+                count = int(conn.execute("SELECT COUNT(*) FROM segments").fetchone()[0])
+                if count >= self.slot_count:
+                    victim = self._oldest_unprotected(conn)
+                    if victim is None:
+                        raise ApiError(
+                            507,
+                            "buffer_full",
+                            "every slot holds a retained segment; release a hold"
+                            " before more segments can be accepted",
+                            slot_count=self.slot_count,
+                        )
+                    conn.execute("DELETE FROM segments WHERE number = ?", (victim.number,))
+
+                # Seal the upload with whichever key is active right now, then
+                # rename the complete file into place before committing the
+                # row.  A crash between rename and COMMIT leaves an orphan
+                # that startup reconciliation removes; a failed INSERT rolls
+                # back and the old victim row/file (unlinked only after
+                # commit) remain intact.
+                if self._key_ring is not None:
+                    key = self._key_ring.get(self._current_key)
+                    if key is None:
+                        # Cannot happen after open() validated the key set.
+                        raise ApiError(
+                            500,
+                            "key_unavailable",
+                            "the active encryption key is not loaded",
+                        )
+                    staging = self.new_spool_path(number)
+                    plaintext = b"".join(spool.iter_plaintext())
+                    encrypt_segment_file(key, number, plaintext, staging)
+                    os.replace(staging, self.segment_path(number))
+                    enc_key: Optional[str] = self._current_key
+                else:
+                    os.replace(spool.path, self.segment_path(number))
+                    enc_key = None
+                received_at = time.time()
+                conn.execute(
+                    "INSERT INTO segments(number, size, sha256, received_at, enc_key)"
+                    " VALUES (?,?,?,?,?)",
+                    (number, size, sha256, received_at, enc_key),
+                )
+                created = Segment(number, size, sha256, received_at, enc_key)
+        finally:
+            if staging is not None:
+                staging.unlink(missing_ok=True)
 
         self._sync_dir()
         if victim is not None:
@@ -657,7 +884,8 @@ class Store:
     def _oldest_unprotected(conn: sqlite3.Connection) -> Optional[Segment]:
         ranges = Store._ranges(conn)
         for row in conn.execute(
-            "SELECT number, size, sha256, received_at FROM segments ORDER BY number"
+            "SELECT number, size, sha256, received_at, enc_key FROM segments"
+            " ORDER BY number"
         ):
             candidate = _segment(row)
             if not _covered(ranges, candidate.number):
@@ -687,7 +915,9 @@ class Store:
         Opening the file before releasing the lock guarantees that a concurrent
         hold release plus eviction cannot unlink the path between validation and
         open; the returned handle stays readable even if the file is later
-        unlinked.
+        unlinked.  Encrypted segments are authenticated and decrypted under
+        the same lock, so callers always read the original plaintext bytes
+        regardless of which key protects the file.
         """
         assert self._conn is not None, "Store.open() not called"
         with self._lock:
@@ -707,7 +937,7 @@ class Store:
                     hold_end=hold.end,
                 )
             row = self._conn.execute(
-                "SELECT number, size, sha256, received_at FROM segments"
+                "SELECT number, size, sha256, received_at, enc_key FROM segments"
                 " WHERE number = ?",
                 (number,),
             ).fetchone()
@@ -716,10 +946,30 @@ class Store:
                     404, "segment_not_found", f"segment {number} is not recorded"
                 )
             segment = _segment(row)
-            try:
-                handle = open(self.segment_path(number), "rb")
-            except OSError:
+            if segment.enc_key is None:
+                try:
+                    handle = open(self.segment_path(number), "rb")
+                except OSError:
+                    raise ApiError(
+                        410, "segment_lost", f"segment {number} is no longer available"
+                    ) from None
+                return hold, segment, handle
+            key = self._key_ring.get(segment.enc_key) if self._key_ring else None
+            if key is None:
                 raise ApiError(
-                    410, "segment_lost", f"segment {number} is no longer available"
+                    410,
+                    "segment_lost",
+                    f"segment {number} is protected with key"
+                    f" {segment.enc_key!r}, which is not loaded",
+                )
+            try:
+                plaintext = decrypt_segment_file(
+                    key, number, self.segment_path(number)
+                )
+            except SegmentDecryptError:
+                raise ApiError(
+                    410,
+                    "segment_lost",
+                    f"segment {number} failed its integrity check",
                 ) from None
-            return hold, segment, handle
+            return hold, segment, io.BytesIO(plaintext)
